@@ -1,9 +1,17 @@
 package com.example.smartbite
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.util.Patterns
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.content.edit
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -13,7 +21,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -46,11 +60,14 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -61,6 +78,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import kotlinx.coroutines.launch
@@ -70,7 +88,11 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 // ==================================================
 // 1. MAIN ACTIVITY
@@ -154,7 +176,9 @@ data class PlacedOrder(
     val address: String,
     val paymentMethod: String,
     val placedAt: String,
-    val statusIndex: Int = 0
+    val statusIndex: Int = 0,
+    val rating: Int = 0,
+    val reviewTag: String = ""
 )
 
 private val orderStatusSteps = listOf(
@@ -162,6 +186,13 @@ private val orderStatusSteps = listOf(
     "Preparing",
     "Out for Delivery",
     "Delivered"
+)
+
+private val orderStatusDescriptions = listOf(
+    "Restaurant received your order and confirmed it.",
+    "Chef is freshly preparing your delicious meal.",
+    "Your delivery partner is on the way to your address.",
+    "Delivered safely! Enjoy your meal."
 )
 
 private val presetAddresses = listOf(
@@ -389,6 +420,7 @@ private object SmartBitePrefs {
     private const val KEY_FAVORITES = "favorites"
     private const val KEY_ORDERS = "orders"
     private const val KEY_RECENT_SEARCHES = "recent_searches"
+    private const val KEY_DISH_RATINGS = "dish_ratings"
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -480,7 +512,9 @@ private object SmartBitePrefs {
                             address = obj.getString("address"),
                             paymentMethod = obj.getString("paymentMethod"),
                             placedAt = obj.getString("placedAt"),
-                            statusIndex = obj.optInt("statusIndex", 0)
+                            statusIndex = obj.optInt("statusIndex", 0),
+                            rating = obj.optInt("rating", 0),
+                            reviewTag = obj.optString("reviewTag", "")
                         )
                     )
                 }
@@ -504,10 +538,104 @@ private object SmartBitePrefs {
                     .put("paymentMethod", order.paymentMethod)
                     .put("placedAt", order.placedAt)
                     .put("statusIndex", order.statusIndex)
+                    .put("rating", order.rating)
+                    .put("reviewTag", order.reviewTag)
             )
         }
         prefs(context).edit { putString(KEY_ORDERS, arr.toString()) }
     }
+
+    fun getDishRatings(context: Context): Map<Int, Int> {
+        val raw = prefs(context).getString(KEY_DISH_RATINGS, "{}") ?: "{}"
+        return try {
+            val obj = JSONObject(raw)
+            buildMap {
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    put(k.toInt(), obj.getInt(k))
+                }
+            }
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun saveDishRatings(context: Context, ratings: Map<Int, Int>) {
+        val obj = JSONObject()
+        ratings.forEach { (id, stars) -> obj.put(id.toString(), stars) }
+        prefs(context).edit { putString(KEY_DISH_RATINGS, obj.toString()) }
+    }
+}
+
+private fun createTempCameraUri(context: Context): Uri? {
+    return try {
+        val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+        val tempFile = File(dir, "profile_cam_${System.currentTimeMillis()}.jpg")
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", tempFile)
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun playOrderSuccessSound() {
+    Thread {
+        try {
+            val sampleRate = 44100
+            // Warm ascending success chime: C5 -> E5 -> G5
+            val notes = doubleArrayOf(523.25, 659.25, 783.99)
+            val noteDurationSec = 0.14
+            val tailSec = 0.28
+            val totalSamples = ((notes.size * noteDurationSec + tailSec) * sampleRate).toInt()
+            val pcm = ShortArray(totalSamples)
+
+            for (i in 0 until totalSamples) {
+                val t = i.toDouble() / sampleRate
+                var sample = 0.0
+                for (n in notes.indices) {
+                    val start = n * noteDurationSec
+                    if (t >= start) {
+                        val localT = t - start
+                        val attack = (localT / 0.012).coerceIn(0.0, 1.0)
+                        val decay = exp(-localT * 5.2)
+                        sample += (sin(2.0 * PI * notes[n] * localT) +
+                            0.25 * sin(4.0 * PI * notes[n] * localT)) * attack * decay
+                    }
+                }
+                pcm[i] = (sample * 0.24 * Short.MAX_VALUE).toInt()
+                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                    .toShort()
+            }
+
+            val minBuf = AudioTrack.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(maxOf(minBuf, pcm.size * 2))
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+            track.write(pcm, 0, pcm.size)
+            track.play()
+            Thread.sleep(((notes.size * noteDurationSec + tailSec) * 1000).toLong() + 80L)
+            track.release()
+        } catch (_: Exception) {
+        }
+    }.start()
 }
 
 private fun saveProfileImageToInternalStorage(context: Context, uri: Uri, oldPath: String?): String? {
@@ -719,7 +847,7 @@ private fun VegIndicator(isVeg: Boolean = true, size: Dp = 14.dp) {
 }
 
 @Composable
-private fun BackArrowIcon(tint: Color, modifier: Modifier = Modifier.size(20.dp)) {
+private fun BackArrowIcon(tint: Color, modifier: Modifier = Modifier) {
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
@@ -731,6 +859,316 @@ private fun BackArrowIcon(tint: Color, modifier: Modifier = Modifier.size(20.dp)
             lineTo(w * 0.82f, h * 0.50f)
         }
         drawPath(p, color = tint, style = Stroke(width = w * 0.11f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+    }
+}
+
+private enum class SprinkleStyle { HEARTS, STARS, CONFETTI }
+
+@Composable
+private fun SprinkleBurst(
+    trigger: Int,
+    style: SprinkleStyle,
+    modifier: Modifier = Modifier,
+    radiusDp: Dp = 36.dp
+) {
+    val progress = remember { Animatable(1f) }
+    LaunchedEffect(trigger) {
+        if (trigger > 0) {
+            progress.snapTo(0f)
+            progress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = if (style == SprinkleStyle.CONFETTI) 950 else 650, easing = LinearOutSlowInEasing)
+            )
+        }
+    }
+
+    val p = progress.value
+    if (trigger == 0 || p >= 1f) return
+
+    val colors = remember(style) {
+        when (style) {
+            SprinkleStyle.HEARTS -> listOf(
+                Color(0xFFE23744), Color(0xFFFF5C8A), Color(0xFFFF8FA3),
+                Color(0xFFFFB703), Color(0xFFFF4D6D), Color(0xFFF72585)
+            )
+            SprinkleStyle.STARS -> listOf(
+                Color(0xFFFFB703), Color(0xFFFFD166), Color(0xFFFB8500),
+                Color(0xFFE23744), Color(0xFF24963F), Color(0xFFFFE066)
+            )
+            SprinkleStyle.CONFETTI -> listOf(
+                Color(0xFFE23744), Color(0xFF24963F), Color(0xFFFFB703),
+                Color(0xFF2196F3), Color(0xFFFF5C8A), Color(0xFF9C27B0)
+            )
+        }
+    }
+
+    val particleCount = if (style == SprinkleStyle.CONFETTI) 24 else 14
+
+    Canvas(modifier = modifier) {
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val maxRadius = radiusDp.toPx()
+        val alpha = (1f - p * p).coerceIn(0f, 1f)
+        for (i in 0 until particleCount) {
+            val baseAngle = (2.0 * PI * i / particleCount) + if (i % 2 == 0) 0.14 else -0.08
+            val speed = 0.72f + (i % 4) * 0.18f
+            val dist = maxRadius * speed * p
+            val gravity = if (style == SprinkleStyle.CONFETTI) maxRadius * 0.45f * p * p else maxRadius * 0.12f * p * p
+            val px = cx + (cos(baseAngle) * dist).toFloat()
+            val py = cy + (sin(baseAngle) * dist).toFloat() + gravity
+            val color = colors[i % colors.size].copy(alpha = alpha)
+            val dotSize = (if (style == SprinkleStyle.CONFETTI) 5.dp else 3.8.dp).toPx() * (1f - 0.35f * p)
+
+            when {
+                style == SprinkleStyle.HEARTS && i % 2 == 0 -> {
+                    val s = dotSize * 2.1f
+                    val heart = Path().apply {
+                        moveTo(px, py + s * 0.4f)
+                        cubicTo(px - s * 0.6f, py - s * 0.1f, px - s * 0.5f, py - s * 0.6f, px, py - s * 0.25f)
+                        cubicTo(px + s * 0.5f, py - s * 0.6f, px + s * 0.6f, py - s * 0.1f, px, py + s * 0.4f)
+                        close()
+                    }
+                    drawPath(heart, color = color)
+                }
+                style == SprinkleStyle.STARS && i % 2 == 0 -> {
+                    val outer = dotSize * 1.45f
+                    val inner = outer * 0.45f
+                    val star = Path()
+                    for (pt in 0 until 10) {
+                        val r = if (pt % 2 == 0) outer else inner
+                        val ang = -PI / 2.0 + pt * PI / 5.0
+                        val sx = px + (cos(ang) * r).toFloat()
+                        val sy = py + (sin(ang) * r).toFloat()
+                        if (pt == 0) star.moveTo(sx, sy) else star.lineTo(sx, sy)
+                    }
+                    star.close()
+                    drawPath(star, color = color)
+                }
+                else -> {
+                    drawCircle(color = color, radius = dotSize, center = Offset(px, py))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeartSprinkleButton(
+    isFavorite: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+    containerSize: Dp = 30.dp,
+    iconSize: Dp = 16.dp
+) {
+    val haptics = LocalHapticFeedback.current
+    var sprinkleTrigger by remember { mutableIntStateOf(0) }
+    val scale = remember { Animatable(1f) }
+
+    LaunchedEffect(sprinkleTrigger) {
+        if (sprinkleTrigger > 0) {
+            scale.snapTo(0.75f)
+            scale.animateTo(
+                targetValue = 1.32f,
+                animationSpec = spring(dampingRatio = 0.35f, stiffness = Spring.StiffnessMedium)
+            )
+            scale.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy)
+            )
+        }
+    }
+
+    Box(modifier = modifier.size(containerSize), contentAlignment = Alignment.Center) {
+        SprinkleBurst(
+            trigger = sprinkleTrigger,
+            style = SprinkleStyle.HEARTS,
+            modifier = Modifier.size(containerSize * 2.5f),
+            radiusDp = 34.dp
+        )
+        Box(
+            modifier = Modifier
+                .size(containerSize)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.94f))
+                .clickable {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    if (!isFavorite) {
+                        sprinkleTrigger++
+                    }
+                    onToggle()
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            HeartIcon(
+                filled = isFavorite,
+                tint = if (isFavorite) ZomatoRed else ZomatoGray,
+                modifier = Modifier
+                    .size(iconSize)
+                    .scale(scale.value)
+            )
+        }
+    }
+}
+
+@Composable
+private fun StarShape(
+    filled: Boolean,
+    fillColor: Color = ZomatoGold,
+    outlineColor: Color = Color(0xFFBDBDBD),
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val outer = size.minDimension * 0.46f
+        val inner = outer * 0.46f
+        val path = Path()
+        for (i in 0 until 10) {
+            val r = if (i % 2 == 0) outer else inner
+            val angle = -PI / 2.0 + i * PI / 5.0
+            val x = cx + (cos(angle) * r).toFloat()
+            val y = cy + (sin(angle) * r).toFloat()
+            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        }
+        path.close()
+        if (filled) {
+            drawPath(path, color = fillColor)
+        } else {
+            drawPath(path, color = outlineColor, style = Stroke(width = size.minDimension * 0.08f, join = StrokeJoin.Round))
+        }
+    }
+}
+
+@Composable
+private fun InteractiveStarRating(
+    rating: Int,
+    onRate: (Int) -> Unit,
+    starSize: Dp = 32.dp,
+    showLabel: Boolean = true
+) {
+    val haptics = LocalHapticFeedback.current
+    var sprinkleIndex by remember { mutableIntStateOf(-1) }
+    var sprinkleTrigger by remember { mutableIntStateOf(0) }
+    val labels = listOf("", "Poor", "Fair", "Good", "Very Good", "Loved it! 🤩")
+
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            for (star in 1..5) {
+                val filled = star <= rating
+                val animatedScale by animateFloatAsState(
+                    targetValue = if (filled && star == rating && sprinkleTrigger > 0) 1.24f else if (filled) 1.08f else 1f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMedium
+                    ),
+                    label = "StarScale$star"
+                )
+                Box(contentAlignment = Alignment.Center) {
+                    if (sprinkleIndex == star) {
+                        SprinkleBurst(
+                            trigger = sprinkleTrigger,
+                            style = SprinkleStyle.STARS,
+                            modifier = Modifier.size(starSize * 2.5f),
+                            radiusDp = 38.dp
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(starSize + 8.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                sprinkleIndex = star
+                                sprinkleTrigger++
+                                onRate(star)
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        StarShape(
+                            filled = filled,
+                            modifier = Modifier
+                                .size(starSize)
+                                .scale(animatedScale)
+                        )
+                    }
+                }
+            }
+        }
+        if (showLabel && rating in 1..5) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = labels[rating],
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (rating >= 4) ZomatoGreen else ZomatoGold
+            )
+        }
+    }
+}
+
+@Composable
+private fun AnimatedSuccessCheckmark(
+    modifier: Modifier = Modifier,
+    size: Dp = 92.dp
+) {
+    val circleScale = remember { Animatable(0f) }
+    val checkProgress = remember { Animatable(0f) }
+    var confettiTrigger by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(Unit) {
+        confettiTrigger = 1
+        circleScale.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(dampingRatio = 0.45f, stiffness = Spring.StiffnessLow)
+        )
+        checkProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing)
+        )
+    }
+
+    Box(modifier = modifier.size(size * 1.9f), contentAlignment = Alignment.Center) {
+        SprinkleBurst(
+            trigger = confettiTrigger,
+            style = SprinkleStyle.CONFETTI,
+            modifier = Modifier.fillMaxSize(),
+            radiusDp = size * 0.9f
+        )
+        Canvas(
+            modifier = Modifier
+                .size(size)
+                .scale(circleScale.value)
+        ) {
+            val w = this.size.width
+            val h = this.size.height
+            // Outer halo
+            drawCircle(color = ZomatoGreen.copy(alpha = 0.16f), radius = w * 0.56f)
+            // Solid green circle
+            drawCircle(color = ZomatoGreen, radius = w * 0.44f)
+
+            val cp = checkProgress.value
+            if (cp > 0f) {
+                val p1 = Offset(w * 0.30f, h * 0.52f)
+                val p2 = Offset(w * 0.44f, h * 0.66f)
+                val p3 = Offset(w * 0.72f, h * 0.36f)
+                val stroke = Stroke(width = w * 0.085f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                val path = Path().apply {
+                    moveTo(p1.x, p1.y)
+                    if (cp <= 0.42f) {
+                        val t = cp / 0.42f
+                        lineTo(p1.x + (p2.x - p1.x) * t, p1.y + (p2.y - p1.y) * t)
+                    } else {
+                        val t = (cp - 0.42f) / 0.58f
+                        lineTo(p2.x, p2.y)
+                        lineTo(p2.x + (p3.x - p2.x) * t, p2.y + (p3.y - p2.y) * t)
+                    }
+                }
+                drawPath(path, color = Color.White, style = stroke)
+            }
+        }
     }
 }
 
@@ -761,6 +1199,8 @@ fun SmartBiteApp() {
     var searchText by rememberSaveable { mutableStateOf("") }
     var category by rememberSaveable { mutableStateOf("All") }
     var selectedRecipeId by rememberSaveable { mutableStateOf<Int?>(null) }
+    var trackingOrderId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showOrderHistory by rememberSaveable { mutableStateOf(false) }
     var appliedCoupon by rememberSaveable { mutableStateOf<String?>(null) }
     var showAddressDialog by rememberSaveable { mutableStateOf(false) }
 
@@ -774,10 +1214,60 @@ fun SmartBiteApp() {
     val recentSearches = remember {
         mutableStateListOf<String>().apply { addAll(SmartBitePrefs.getRecentSearches(context)) }
     }
+    val dishRatings = remember {
+        mutableStateMapOf<Int, Int>().apply { putAll(SmartBitePrefs.getDishRatings(context)) }
+    }
 
     val selectedRecipe = selectedRecipeId?.let(::findRecipe)
+    val trackingOrder = trackingOrderId?.let { id -> orders.find { it.orderId == id } }
+    val isOverlayScreenOpen = selectedRecipe != null || trackingOrder != null || showOrderHistory
     val totalCartItems = cart.values.sum()
     val cartSubtotal = cart.entries.sumOf { (id, qty) -> (findRecipe(id)?.price ?: 0) * qty }
+
+    fun rateOrder(orderId: String, stars: Int, tag: String = "") {
+        val idx = orders.indexOfFirst { it.orderId == orderId }
+        if (idx >= 0) {
+            orders[idx] = orders[idx].copy(rating = stars, reviewTag = tag)
+            SmartBitePrefs.saveOrders(context, orders.toList())
+            notify("Thanks for rating #$orderId — $stars ★!")
+        }
+    }
+
+    fun rateDish(recipeId: Int, stars: Int) {
+        dishRatings[recipeId] = stars
+        SmartBitePrefs.saveDishRatings(context, dishRatings.toMap())
+        val dishName = findRecipe(recipeId)?.name ?: "dish"
+        notify("You rated $dishName $stars ★!")
+    }
+
+    fun advanceOrderStatus(orderId: String) {
+        val idx = orders.indexOfFirst { it.orderId == orderId }
+        if (idx >= 0) {
+            val current = orders[idx]
+            val next = (current.statusIndex + 1).coerceAtMost(orderStatusSteps.lastIndex)
+            orders[idx] = current.copy(statusIndex = next)
+            SmartBitePrefs.saveOrders(context, orders.toList())
+            if (next == orderStatusSteps.lastIndex && current.statusIndex < orderStatusSteps.lastIndex) {
+                playOrderSuccessSound()
+                notify("Order #$orderId Delivered! Enjoy your meal 🎉")
+            } else {
+                notify("Order #$orderId: ${orderStatusSteps[next]}")
+            }
+        }
+    }
+
+    fun reorderItems(order: PlacedOrder) {
+        order.items.forEach { (id, qty) ->
+            if (findRecipe(id) != null) {
+                cart[id] = (cart[id] ?: 0) + qty
+            }
+        }
+        trackingOrderId = null
+        showOrderHistory = false
+        selectedRecipeId = null
+        selectedTab = "Cart"
+        notify("Items added back to cart")
+    }
 
     fun toggleFavorite(id: Int) {
         if (favorites.contains(id)) {
@@ -833,11 +1323,17 @@ fun SmartBiteApp() {
         }
     }
 
-    // Back gesture returns from dish details to the current tab before leaving app
-    BackHandler(enabled = loggedIn && selectedRecipe != null) {
+    // Back gesture returns cleanly through overlay screens before leaving the app
+    BackHandler(enabled = loggedIn && trackingOrder != null) {
+        trackingOrderId = null
+    }
+    BackHandler(enabled = loggedIn && trackingOrder == null && showOrderHistory) {
+        showOrderHistory = false
+    }
+    BackHandler(enabled = loggedIn && trackingOrder == null && !showOrderHistory && selectedRecipe != null) {
         selectedRecipeId = null
     }
-    BackHandler(enabled = loggedIn && selectedRecipe == null && selectedTab != "Home") {
+    BackHandler(enabled = loggedIn && !isOverlayScreenOpen && selectedTab != "Home") {
         selectedTab = "Home"
     }
 
@@ -871,7 +1367,7 @@ fun SmartBiteApp() {
         },
         bottomBar = {
             Column {
-                val showFloatingCart = totalCartItems > 0 && selectedTab != "Cart"
+                val showFloatingCart = totalCartItems > 0 && selectedTab != "Cart" && trackingOrder == null && !showOrderHistory
                 AnimatedVisibility(
                     visible = showFloatingCart,
                     enter = slideInVertically { it } + fadeIn(),
@@ -882,12 +1378,14 @@ fun SmartBiteApp() {
                         subtotal = cartSubtotal,
                         onViewCart = {
                             selectedRecipeId = null
+                            trackingOrderId = null
+                            showOrderHistory = false
                             selectedTab = "Cart"
                         }
                     )
                 }
 
-                if (selectedRecipe == null) {
+                if (!isOverlayScreenOpen) {
                     ZomatoBottomBar(
                         selectedTab = selectedTab,
                         cartCount = totalCartItems,
@@ -903,11 +1401,35 @@ fun SmartBiteApp() {
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            if (selectedRecipe != null) {
+            if (trackingOrder != null) {
+                OrderTrackingScreen(
+                    order = trackingOrder,
+                    onBack = { trackingOrderId = null },
+                    onAdvanceStatus = { advanceOrderStatus(trackingOrder.orderId) },
+                    onRateOrder = { stars, tag -> rateOrder(trackingOrder.orderId, stars, tag) },
+                    onReorder = { reorderItems(trackingOrder) },
+                    onCallPartner = { notify("Calling delivery partner (demo)...") },
+                    onChatPartner = { notify("Chat with delivery partner opened (demo)") }
+                )
+            } else if (showOrderHistory) {
+                OrderHistoryScreen(
+                    orders = orders,
+                    onBack = { showOrderHistory = false },
+                    onTrackOrder = { trackingOrderId = it.orderId },
+                    onRateOrder = ::rateOrder,
+                    onReorder = ::reorderItems,
+                    onBrowseMenu = {
+                        showOrderHistory = false
+                        selectedTab = "Home"
+                    }
+                )
+            } else if (selectedRecipe != null) {
                 RecipeDetailsScreen(
                     recipe = selectedRecipe,
                     isFavorite = favorites.contains(selectedRecipe.id),
                     quantity = cart[selectedRecipe.id] ?: 0,
+                    userRating = dishRatings[selectedRecipe.id] ?: 0,
+                    onRate = { stars -> rateDish(selectedRecipe.id, stars) },
                     onBack = { selectedRecipeId = null },
                     onFavorite = { toggleFavorite(selectedRecipe.id) },
                     onAdd = { addToCart(selectedRecipe) },
@@ -994,7 +1516,12 @@ fun SmartBiteApp() {
                             appliedCoupon = null
                             order
                         },
-                        onTrackOrders = { selectedTab = "Profile" }
+                        onTrackOrder = { order ->
+                            trackingOrderId = order.orderId
+                        },
+                        onViewOrderHistory = {
+                            showOrderHistory = true
+                        }
                     )
 
                     "Wishlist" -> WishlistScreen(
@@ -1038,29 +1565,17 @@ fun SmartBiteApp() {
                             SmartBitePrefs.saveProfile(context, newName, newEmail, newAddress)
                             notify("Profile updated successfully")
                         },
-                        onAdvanceOrderStatus = { orderId ->
-                            val idx = orders.indexOfFirst { it.orderId == orderId }
-                            if (idx >= 0) {
-                                val current = orders[idx]
-                                val next = (current.statusIndex + 1).coerceAtMost(orderStatusSteps.lastIndex)
-                                orders[idx] = current.copy(statusIndex = next)
-                                SmartBitePrefs.saveOrders(context, orders.toList())
-                                notify("Order #${orderId}: ${orderStatusSteps[next]}")
-                            }
-                        },
-                        onReorder = { order ->
-                            order.items.forEach { (id, qty) ->
-                                if (findRecipe(id) != null) {
-                                    cart[id] = (cart[id] ?: 0) + qty
-                                }
-                            }
-                            selectedTab = "Cart"
-                            notify("Items added back to cart")
-                        },
+                        onTrackOrder = { order -> trackingOrderId = order.orderId },
+                        onOpenOrderHistory = { showOrderHistory = true },
+                        onAdvanceOrderStatus = ::advanceOrderStatus,
+                        onReorder = ::reorderItems,
+                        onPermissionMessage = ::notify,
                         onLogout = {
                             loggedIn = false
                             selectedTab = "Home"
                             selectedRecipeId = null
+                            trackingOrderId = null
+                            showOrderHistory = false
                             searchText = ""
                             cart.clear()
                             appliedCoupon = null
@@ -2070,11 +2585,6 @@ fun DishOrderCard(
     onRemove: () -> Unit,
     onClick: () -> Unit
 ) {
-    val heartScale by animateFloatAsState(
-        targetValue = if (isFavorite) 1.2f else 1f,
-        label = "HeartScale"
-    )
-
     ElevatedCard(
         modifier = Modifier
             .fillMaxWidth()
@@ -2111,24 +2621,15 @@ fun DishOrderCard(
                     }
                 }
 
-                Box(
+                HeartSprinkleButton(
+                    isFavorite = isFavorite,
+                    onToggle = onFavorite,
+                    containerSize = 28.dp,
+                    iconSize = 15.dp,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(6.dp)
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.92f))
-                        .clickable { onFavorite() },
-                    contentAlignment = Alignment.Center
-                ) {
-                    HeartIcon(
-                        filled = isFavorite,
-                        tint = if (isFavorite) ZomatoRed else ZomatoGray,
-                        modifier = Modifier
-                            .size(16.dp)
-                            .scale(heartScale)
-                    )
-                }
+                )
             }
 
             Spacer(Modifier.width(12.dp))
@@ -2393,8 +2894,10 @@ fun CartScreen(
     onClearItem: (Int) -> Unit,
     onBrowseMenu: () -> Unit,
     onPlaceOrder: (Int, String) -> PlacedOrder,
-    onTrackOrders: () -> Unit
+    onTrackOrder: (PlacedOrder) -> Unit,
+    onViewOrderHistory: () -> Unit
 ) {
+    val haptics = LocalHapticFeedback.current
     var couponInput by rememberSaveable { mutableStateOf("") }
     var couponMessage by rememberSaveable { mutableStateOf("") }
     var couponIsError by rememberSaveable { mutableStateOf(false) }
@@ -2726,7 +3229,10 @@ fun CartScreen(
         item {
             Button(
                 onClick = {
-                    confirmedOrder = onPlaceOrder(grandTotal, selectedPayment)
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    val placed = onPlaceOrder(grandTotal, selectedPayment)
+                    playOrderSuccessSound()
+                    confirmedOrder = placed
                 },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2745,48 +3251,97 @@ fun CartScreen(
     }
 
     if (confirmedOrder != null) {
-        AlertDialog(
+        val placed = confirmedOrder!!
+        Dialog(
             onDismissRequest = {
                 confirmedOrder = null
                 onBrowseMenu()
-            },
-            containerColor = ZomatoWhite,
-            shape = RoundedCornerShape(22.dp),
-            title = {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                    Text("✅", fontSize = 42.sp)
-                    Spacer(Modifier.height(6.dp))
-                    Text("Order Confirmed!", fontWeight = FontWeight.ExtraBold, fontSize = 20.sp, color = ZomatoGreen)
-                }
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Order ID: #${confirmedOrder!!.orderId}", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                    Text("Total Paid: ₹${confirmedOrder!!.totalAmount} (${confirmedOrder!!.paymentMethod})", fontSize = 13.sp)
-                    Text("Delivering to: ${confirmedOrder!!.address}", fontSize = 12.sp, color = ZomatoGray)
-                    Text("Estimated arrival: 20-30 min", fontSize = 12.sp, color = ZomatoGreen, fontWeight = FontWeight.SemiBold)
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        confirmedOrder = null
-                        onTrackOrders()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = ZomatoRed)
+            }
+        ) {
+            Surface(
+                shape = RoundedCornerShape(26.dp),
+                color = ZomatoWhite,
+                shadowElevation = 12.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 22.dp, vertical = 22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text("Track Order", fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    confirmedOrder = null
-                    onBrowseMenu()
-                }) {
-                    Text("Back to Home", color = ZomatoGray)
+                    AnimatedSuccessCheckmark(size = 86.dp)
+                    Text(
+                        text = "Order Placed Successfully!",
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 20.sp,
+                        color = ZomatoGreen
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "We've notified the kitchen. Sit tight!",
+                        fontSize = 12.sp,
+                        color = ZomatoGray
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = ZomatoBg,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Order ID", fontSize = 12.sp, color = ZomatoGray)
+                                Text("#${placed.orderId}", fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, color = ZomatoDark)
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Amount Paid", fontSize = 12.sp, color = ZomatoGray)
+                                Text("₹${placed.totalAmount}", fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, color = ZomatoGreen)
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Payment", fontSize = 12.sp, color = ZomatoGray)
+                                Text(placed.paymentMethod, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = ZomatoDark)
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Est. Delivery", fontSize = 12.sp, color = ZomatoGray)
+                                Text("20–30 min", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = ZomatoRed)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    Button(
+                        onClick = {
+                            confirmedOrder = null
+                            onTrackOrder(placed)
+                        },
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = ZomatoRed)
+                    ) {
+                        Text("Track Order Live  →", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly
+                    ) {
+                        TextButton(onClick = {
+                            confirmedOrder = null
+                            onViewOrderHistory()
+                        }) {
+                            Text("Order History", color = ZomatoRed, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        }
+                        TextButton(onClick = {
+                            confirmedOrder = null
+                            onBrowseMenu()
+                        }) {
+                            Text("Back to Home", color = ZomatoGray, fontSize = 13.sp)
+                        }
+                    }
                 }
             }
-        )
+        }
     }
 }
 
@@ -2860,6 +3415,8 @@ fun RecipeDetailsScreen(
     recipe: Recipe,
     isFavorite: Boolean,
     quantity: Int,
+    userRating: Int,
+    onRate: (Int) -> Unit,
     onBack: () -> Unit,
     onFavorite: () -> Unit,
     onAdd: () -> Unit,
@@ -2900,22 +3457,12 @@ fun RecipeDetailsScreen(
                         }
                     }
 
-                    Surface(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clickable { onFavorite() },
-                        shape = CircleShape,
-                        color = Color.White.copy(alpha = 0.94f),
-                        shadowElevation = 4.dp
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            HeartIcon(
-                                filled = isFavorite,
-                                tint = if (isFavorite) ZomatoRed else ZomatoGray,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
+                    HeartSprinkleButton(
+                        isFavorite = isFavorite,
+                        onToggle = onFavorite,
+                        containerSize = 40.dp,
+                        iconSize = 20.dp
+                    )
                 }
 
                 if (recipe.offerTag != null) {
@@ -3009,7 +3556,34 @@ fun RecipeDetailsScreen(
                     }
                 }
 
-                Spacer(Modifier.height(22.dp))
+                Spacer(Modifier.height(14.dp))
+                // Interactive Star Rating with Sprinkle Burst
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color(0xFFFFFBF0),
+                    border = BorderStroke(1.dp, ZomatoGold.copy(alpha = 0.35f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = if (userRating > 0) "Your Rating" else "Tap a star to rate this dish",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = ZomatoDark
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        InteractiveStarRating(
+                            rating = userRating,
+                            onRate = onRate,
+                            starSize = 32.dp
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(20.dp))
                 Text("Ingredients", fontSize = 19.sp, fontWeight = FontWeight.ExtraBold, color = ZomatoDark)
                 Spacer(Modifier.height(10.dp))
             }
@@ -3085,10 +3659,14 @@ fun ProfileScreen(
     onPickProfileImage: (Uri) -> Unit,
     onRemoveProfileImage: () -> Unit,
     onSaveProfile: (String, String, String) -> Unit,
+    onTrackOrder: (PlacedOrder) -> Unit,
+    onOpenOrderHistory: () -> Unit,
     onAdvanceOrderStatus: (String) -> Unit,
     onReorder: (PlacedOrder) -> Unit,
+    onPermissionMessage: (String) -> Unit,
     onLogout: () -> Unit
 ) {
+    val context = LocalContext.current
     var editMode by rememberSaveable { mutableStateOf(false) }
     var editedName by rememberSaveable(name) { mutableStateOf(name) }
     var editedEmail by rememberSaveable(email) { mutableStateOf(email) }
@@ -3096,12 +3674,81 @@ fun ProfileScreen(
     var statusMessage by rememberSaveable { mutableStateOf("") }
     var statusIsError by rememberSaveable { mutableStateOf(false) }
     var showPhotoMenu by rememberSaveable { mutableStateOf(false) }
+    var pendingPermissionType by rememberSaveable { mutableStateOf<String?>(null) } // "camera" or "gallery"
+    var pendingCameraUriString by rememberSaveable { mutableStateOf<String?>(null) }
     var showLogoutDialog by rememberSaveable { mutableStateOf(false) }
 
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         uri?.let(onPickProfileImage)
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val savedUri = pendingCameraUriString?.let(Uri::parse)
+        pendingCameraUriString = null
+        if (success && savedUri != null) {
+            onPickProfileImage(savedUri)
+        }
+    }
+
+    fun launchCameraCapture() {
+        val uri = createTempCameraUri(context)
+        if (uri != null) {
+            pendingCameraUriString = uri.toString()
+            cameraLauncher.launch(uri)
+        } else {
+            onPermissionMessage("Could not open camera storage")
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            launchCameraCapture()
+        } else {
+            onPermissionMessage("Camera permission denied. Enable it in Settings to take a photo.")
+        }
+    }
+
+    val galleryPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val hasAccess = grants.values.any { it }
+        if (hasAccess) {
+            imagePicker.launch("image/*")
+        } else {
+            onPermissionMessage("Photo permission denied. Enable it in Settings to pick a photo.")
+        }
+    }
+
+    fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    fun hasGalleryPermission(): Boolean {
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+            else ->
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun requiredGalleryPermissions(): Array<String> {
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+                arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+                arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+            else ->
+                arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
     }
 
     Column(
@@ -3328,14 +3975,28 @@ fun ProfileScreen(
 
         Spacer(Modifier.height(14.dp))
 
-        // Order history & live tracking
+        // Order history & live tracking preview card
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
             colors = CardDefaults.cardColors(containerColor = ZomatoWhite)
         ) {
             Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("My Orders", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = ZomatoDark)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Order History", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = ZomatoDark)
+                    if (orders.isNotEmpty()) {
+                        TextButton(
+                            onClick = onOpenOrderHistory,
+                            contentPadding = PaddingValues(0.dp)
+                        ) {
+                            Text("View All (${orders.size}) →", color = ZomatoRed, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
                 if (orders.isEmpty()) {
                     Text(
                         "You haven't placed any orders yet. Add dishes to your cart to order!",
@@ -3343,7 +4004,7 @@ fun ProfileScreen(
                         color = ZomatoGray
                     )
                 } else {
-                    orders.forEach { order ->
+                    orders.take(3).forEach { order ->
                         val summary = order.items.entries.mapNotNull { (id, qty) ->
                             findRecipe(id)?.let { "${qty}× ${it.name}" }
                         }.joinToString(", ")
@@ -3351,7 +4012,9 @@ fun ProfileScreen(
                         val isDelivered = order.statusIndex >= orderStatusSteps.lastIndex
 
                         Surface(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onTrackOrder(order) },
                             shape = RoundedCornerShape(14.dp),
                             color = ZomatoBg
                         ) {
@@ -3381,7 +4044,6 @@ fun ProfileScreen(
                                     fontSize = 11.sp,
                                     color = ZomatoGray
                                 )
-                                // Progress bar
                                 LinearProgressIndicator(
                                     progress = { (order.statusIndex + 1f) / orderStatusSteps.size },
                                     modifier = Modifier
@@ -3393,17 +4055,27 @@ fun ProfileScreen(
                                 )
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    TextButton(
+                                        onClick = { onTrackOrder(order) },
+                                        contentPadding = PaddingValues(0.dp)
+                                    ) {
+                                        Text(
+                                            if (isDelivered) "View Timeline" else "Track Live →",
+                                            color = ZomatoRed,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
                                     if (!isDelivered) {
                                         TextButton(
                                             onClick = { onAdvanceOrderStatus(order.orderId) },
                                             contentPadding = PaddingValues(0.dp)
                                         ) {
-                                            Text("Update Status →", color = ZomatoRed, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                            Text("Next Step", color = ZomatoDark, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                         }
-                                    } else {
-                                        Spacer(Modifier.width(1.dp))
                                     }
                                     TextButton(
                                         onClick = { onReorder(order) },
@@ -3413,6 +4085,16 @@ fun ProfileScreen(
                                     }
                                 }
                             }
+                        }
+                    }
+                    if (orders.size > 3) {
+                        OutlinedButton(
+                            onClick = onOpenOrderHistory,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, ZomatoRed)
+                        ) {
+                            Text("See Full Order History", color = ZomatoRed, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -3434,7 +4116,7 @@ fun ProfileScreen(
         Spacer(Modifier.height(12.dp))
     }
 
-    // Profile image edit dialog (Choose / Remove / Cancel)
+    // Profile image edit dialog (Camera / Gallery / Remove / Cancel)
     if (showPhotoMenu) {
         AlertDialog(
             onDismissRequest = { showPhotoMenu = false },
@@ -3448,7 +4130,11 @@ fun ProfileScreen(
                             .fillMaxWidth()
                             .clickable {
                                 showPhotoMenu = false
-                                imagePicker.launch("image/*")
+                                if (hasCameraPermission()) {
+                                    launchCameraCapture()
+                                } else {
+                                    pendingPermissionType = "camera"
+                                }
                             },
                         shape = RoundedCornerShape(12.dp),
                         color = ZomatoSoftRed
@@ -3459,12 +4145,55 @@ fun ProfileScreen(
                         ) {
                             CameraEditIcon(tint = ZomatoRed, modifier = Modifier.size(20.dp))
                             Spacer(Modifier.width(12.dp))
-                            Text(
-                                text = "Choose from Gallery",
-                                color = ZomatoRed,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 14.sp
-                            )
+                            Column {
+                                Text(
+                                    text = "Take Photo with Camera",
+                                    color = ZomatoRed,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp
+                                )
+                                Text(
+                                    text = if (hasCameraPermission()) "Camera permission allowed" else "Asks for camera permission",
+                                    color = ZomatoGray,
+                                    fontSize = 10.sp
+                                )
+                            }
+                        }
+                    }
+
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                showPhotoMenu = false
+                                if (hasGalleryPermission()) {
+                                    imagePicker.launch("image/*")
+                                } else {
+                                    pendingPermissionType = "gallery"
+                                }
+                            },
+                        shape = RoundedCornerShape(12.dp),
+                        color = ZomatoBg
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("🖼", fontSize = 18.sp)
+                            Spacer(Modifier.width(12.dp))
+                            Column {
+                                Text(
+                                    text = "Choose from Gallery",
+                                    color = ZomatoDark,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp
+                                )
+                                Text(
+                                    text = if (hasGalleryPermission()) "Photo access allowed" else "Asks for photo permission",
+                                    color = ZomatoGray,
+                                    fontSize = 10.sp
+                                )
+                            }
                         }
                     }
 
@@ -3500,6 +4229,54 @@ fun ProfileScreen(
             dismissButton = {
                 TextButton(onClick = { showPhotoMenu = false }) {
                     Text("Cancel", color = ZomatoGray)
+                }
+            }
+        )
+    }
+
+    // Pre-permission rationale dialog asked BEFORE launching camera or gallery permission prompt
+    if (pendingPermissionType != null) {
+        val isCamera = pendingPermissionType == "camera"
+        AlertDialog(
+            onDismissRequest = { pendingPermissionType = null },
+            containerColor = ZomatoWhite,
+            shape = RoundedCornerShape(20.dp),
+            title = {
+                Text(
+                    text = if (isCamera) "Allow Camera Access" else "Allow Photo Library Access",
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 18.sp
+                )
+            },
+            text = {
+                Text(
+                    text = if (isCamera) {
+                        "SmartBite needs permission to use your camera so you can take and save a profile picture."
+                    } else {
+                        "SmartBite needs permission to access your photos so you can select and update your profile picture."
+                    },
+                    fontSize = 13.sp,
+                    color = ZomatoGray
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingPermissionType = null
+                        if (isCamera) {
+                            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                        } else {
+                            galleryPermissionLauncher.launch(requiredGalleryPermissions())
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ZomatoRed)
+                ) {
+                    Text("Allow & Continue", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingPermissionType = null }) {
+                    Text("Not Now", color = ZomatoGray)
                 }
             }
         )
@@ -3548,7 +4325,697 @@ private fun ProfileDetailRow(label: String, value: String) {
 }
 
 // ==================================================
-// 16. EMPTY STATE
+// 16. ORDER HISTORY SCREEN
+// ==================================================
+
+@Composable
+fun OrderHistoryScreen(
+    orders: List<PlacedOrder>,
+    onBack: () -> Unit,
+    onTrackOrder: (PlacedOrder) -> Unit,
+    onRateOrder: (String, Int, String) -> Unit,
+    onReorder: (PlacedOrder) -> Unit,
+    onBrowseMenu: () -> Unit
+) {
+    var filter by rememberSaveable { mutableStateOf("All") }
+    var ratingOrder by remember { mutableStateOf<PlacedOrder?>(null) }
+
+    val filteredOrders = remember(orders, filter) {
+        when (filter) {
+            "Active" -> orders.filter { it.statusIndex < orderStatusSteps.lastIndex }
+            "Delivered" -> orders.filter { it.statusIndex >= orderStatusSteps.lastIndex }
+            else -> orders
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ZomatoBg)
+    ) {
+        Surface(color = ZomatoWhite, shadowElevation = 2.dp) {
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clickable { onBack() },
+                        shape = CircleShape,
+                        color = ZomatoBg
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            BackArrowIcon(tint = ZomatoDark, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text("Order History", fontSize = 21.sp, fontWeight = FontWeight.ExtraBold, color = ZomatoDark)
+                        Text("${orders.size} total ${if (orders.size == 1) "order" else "orders"}", fontSize = 11.sp, color = ZomatoGray)
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("All", "Active", "Delivered").forEach { chip ->
+                        val active = filter == chip
+                        Surface(
+                            shape = RoundedCornerShape(50.dp),
+                            color = if (active) ZomatoRed else ZomatoBg,
+                            modifier = Modifier.clickable { filter = chip }
+                        ) {
+                            Text(
+                                text = chip,
+                                color = if (active) Color.White else ZomatoDark,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 15.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (filteredOrders.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                EmptyState(
+                    title = if (orders.isEmpty()) "No orders yet" else "No $filter orders",
+                    subtitle = "Your past and active orders will appear here.",
+                    emoji = "🧾",
+                    actionLabel = if (orders.isEmpty()) "Browse Menu" else "Show All",
+                    onAction = { if (orders.isEmpty()) onBrowseMenu() else filter = "All" }
+                )
+            }
+        } else {
+            LazyColumn(
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                items(filteredOrders, key = { it.orderId }) { order ->
+                    val statusText = orderStatusSteps.getOrElse(order.statusIndex) { "Order Placed" }
+                    val isDelivered = order.statusIndex >= orderStatusSteps.lastIndex
+                    val firstRecipes = order.items.keys.mapNotNull(::findRecipe).take(3)
+                    val summary = order.items.entries.mapNotNull { (id, qty) ->
+                        findRecipe(id)?.let { "${qty}× ${it.name}" }
+                    }.joinToString(", ")
+
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onTrackOrder(order) },
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(containerColor = ZomatoWhite),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+                    ) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Order #${order.orderId}", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, color = ZomatoDark)
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = if (isDelivered) ZomatoSoftGreen else ZomatoSoftRed
+                                ) {
+                                    Text(
+                                        statusText,
+                                        color = if (isDelivered) ZomatoGreen else ZomatoRed,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                firstRecipes.forEach { dish ->
+                                    FoodImage(
+                                        recipe = dish,
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .padding(end = 6.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(summary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = ZomatoDark, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    Text("${order.placedAt}  •  ${order.paymentMethod}", fontSize = 11.sp, color = ZomatoGray)
+                                }
+                                Text("₹${order.totalAmount}", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, color = ZomatoDark)
+                            }
+
+                            Text("Delivered to: ${order.address}", fontSize = 11.sp, color = ZomatoGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
+
+                            HorizontalDivider(color = ZomatoBg)
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (order.rating > 0) {
+                                    Surface(shape = RoundedCornerShape(8.dp), color = Color(0xFFFFF8E1)) {
+                                        Text(
+                                            "Rated ${order.rating} ★${if (order.reviewTag.isNotBlank()) " • ${order.reviewTag}" else ""}",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = ZomatoDark,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                } else if (isDelivered) {
+                                    TextButton(onClick = { ratingOrder = order }, contentPadding = PaddingValues(0.dp)) {
+                                        Text("★ Rate Order", color = ZomatoGold, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    }
+                                } else {
+                                    TextButton(onClick = { onTrackOrder(order) }, contentPadding = PaddingValues(0.dp)) {
+                                        Text("Track Order →", color = ZomatoRed, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    }
+                                }
+
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (isDelivered) {
+                                        OutlinedButton(
+                                            onClick = { onTrackOrder(order) },
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                            modifier = Modifier.height(34.dp),
+                                            shape = RoundedCornerShape(10.dp)
+                                        ) {
+                                            Text("View", fontSize = 12.sp, color = ZomatoDark)
+                                        }
+                                    }
+                                    Button(
+                                        onClick = { onReorder(order) },
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                                        modifier = Modifier.height(34.dp),
+                                        shape = RoundedCornerShape(10.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = ZomatoRed)
+                                    ) {
+                                        Text("Reorder", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (ratingOrder != null) {
+        val target = ratingOrder!!
+        var tempStars by remember(target.orderId) { mutableIntStateOf(target.rating) }
+        var tempTag by remember(target.orderId) { mutableStateOf(target.reviewTag) }
+        AlertDialog(
+            onDismissRequest = { ratingOrder = null },
+            containerColor = ZomatoWhite,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("Rate Order #${target.orderId}", fontWeight = FontWeight.ExtraBold, fontSize = 18.sp) },
+            text = {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+                    Text("How was your meal?", fontSize = 13.sp, color = ZomatoGray)
+                    Spacer(Modifier.height(10.dp))
+                    InteractiveStarRating(
+                        rating = tempStars,
+                        onRate = { tempStars = it },
+                        starSize = 36.dp
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(listOf("Delicious", "Hot & Fresh", "Fast Delivery", "Great Packing")) { tag ->
+                            val selected = tempTag == tag
+                            Surface(
+                                shape = RoundedCornerShape(50.dp),
+                                color = if (selected) ZomatoSoftRed else ZomatoBg,
+                                border = if (selected) BorderStroke(1.dp, ZomatoRed) else null,
+                                modifier = Modifier.clickable { tempTag = if (selected) "" else tag }
+                            ) {
+                                Text(
+                                    tag,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (selected) ZomatoRed else ZomatoDark,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = tempStars > 0,
+                    onClick = {
+                        onRateOrder(target.orderId, tempStars, tempTag)
+                        ratingOrder = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ZomatoRed)
+                ) {
+                    Text("Submit Rating", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { ratingOrder = null }) {
+                    Text("Cancel", color = ZomatoGray)
+                }
+            }
+        )
+    }
+}
+
+// ==================================================
+// 17. VISUAL ORDER TRACKING SCREEN (MAP + TIMELINE)
+// ==================================================
+
+@Composable
+fun OrderTrackingScreen(
+    order: PlacedOrder,
+    onBack: () -> Unit,
+    onAdvanceStatus: () -> Unit,
+    onRateOrder: (Int, String) -> Unit,
+    onReorder: () -> Unit,
+    onCallPartner: () -> Unit,
+    onChatPartner: () -> Unit
+) {
+    val isDelivered = order.statusIndex >= orderStatusSteps.lastIndex
+    val targetFraction = when (order.statusIndex) {
+        0 -> 0.08f
+        1 -> 0.30f
+        2 -> 0.72f
+        else -> 1.0f
+    }
+    val animatedProgress by animateFloatAsState(
+        targetValue = targetFraction,
+        animationSpec = tween(durationMillis = 850, easing = FastOutSlowInEasing),
+        label = "RiderRouteProgress"
+    )
+
+    val etaHeadline = when (order.statusIndex) {
+        0 -> "Confirming your order • ~28 mins"
+        1 -> "Preparing your food • ~22 mins"
+        2 -> "Arriving in 10 mins"
+        else -> "Delivered! Enjoy your meal 🎉"
+    }
+
+    var selectedTag by remember(order.orderId, order.reviewTag) { mutableStateOf(order.reviewTag) }
+    val firstRestaurant = order.items.keys.mapNotNull(::findRecipe).firstOrNull()?.restaurantName ?: "SmartBite Kitchen"
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ZomatoBg)
+    ) {
+        // Header bar
+        Surface(color = ZomatoWhite, shadowElevation = 2.dp) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clickable { onBack() },
+                    shape = CircleShape,
+                    color = ZomatoBg
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        BackArrowIcon(tint = ZomatoDark, modifier = Modifier.size(18.dp))
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Track Order #${order.orderId}", fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = ZomatoDark)
+                    Text(etaHeadline, fontSize = 12.sp, color = if (isDelivered) ZomatoGreen else ZomatoRed, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Visual route map card
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = ZomatoWhite),
+                elevation = CardDefaults.cardElevation(defaultElevation = 3.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(190.dp)
+                        .background(Color(0xFFEEF3EF))
+                ) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val w = size.width
+                        val h = size.height
+
+                        // Stylized subtle map blocks / parks
+                        drawRoundRect(
+                            color = Color(0xFFDCEBDB),
+                            topLeft = Offset(w * 0.08f, h * 0.12f),
+                            size = Size(w * 0.24f, h * 0.28f),
+                            cornerRadius = CornerRadius(14f, 14f)
+                        )
+                        drawRoundRect(
+                            color = Color(0xFFDCEBDB),
+                            topLeft = Offset(w * 0.64f, h * 0.56f),
+                            size = Size(w * 0.28f, h * 0.30f),
+                            cornerRadius = CornerRadius(14f, 14f)
+                        )
+
+                        // Subtle roads
+                        drawLine(Color.White, Offset(0f, h * 0.36f), Offset(w, h * 0.26f), strokeWidth = 10f)
+                        drawLine(Color.White, Offset(0f, h * 0.72f), Offset(w, h * 0.64f), strokeWidth = 10f)
+                        drawLine(Color.White, Offset(w * 0.32f, 0f), Offset(w * 0.38f, h), strokeWidth = 9f)
+                        drawLine(Color.White, Offset(w * 0.72f, 0f), Offset(w * 0.66f, h), strokeWidth = 9f)
+
+                        // Quadratic Bezier route points
+                        val start = Offset(w * 0.14f, h * 0.64f)
+                        val ctrl = Offset(w * 0.50f, h * 0.14f)
+                        val end = Offset(w * 0.86f, h * 0.50f)
+
+                        // Dashed background route
+                        val fullRoute = Path().apply {
+                            moveTo(start.x, start.y)
+                            quadraticTo(ctrl.x, ctrl.y, end.x, end.y)
+                        }
+                        drawPath(
+                            path = fullRoute,
+                            color = Color(0xFF9E9E9E),
+                            style = Stroke(
+                                width = 6f,
+                                cap = StrokeCap.Round,
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 12f), 0f)
+                            )
+                        )
+
+                        // Active completed route line up to animatedProgress
+                        val tMax = animatedProgress.coerceIn(0f, 1f)
+                        val activePath = Path().apply {
+                            moveTo(start.x, start.y)
+                            val steps = 36
+                            for (i in 1..steps) {
+                                val t = (i.toFloat() / steps) * tMax
+                                val omt = 1f - t
+                                val bx = omt * omt * start.x + 2f * omt * t * ctrl.x + t * t * end.x
+                                val by = omt * omt * start.y + 2f * omt * t * ctrl.y + t * t * end.y
+                                lineTo(bx, by)
+                            }
+                        }
+                        drawPath(
+                            path = activePath,
+                            color = if (isDelivered) ZomatoGreen else ZomatoRed,
+                            style = Stroke(width = 8f, cap = StrokeCap.Round)
+                        )
+
+                        // Restaurant start pin
+                        drawCircle(color = ZomatoDark, radius = 16f, center = start)
+                        drawCircle(color = Color.White, radius = 7f, center = start)
+
+                        // Home destination pin
+                        drawCircle(color = ZomatoGreen, radius = 16f, center = end)
+                        drawCircle(color = Color.White, radius = 7f, center = end)
+
+                        // Moving rider marker along the curve
+                        val omt = 1f - tMax
+                        val rx = omt * omt * start.x + 2f * omt * tMax * ctrl.x + tMax * tMax * end.x
+                        val ry = omt * omt * start.y + 2f * omt * tMax * ctrl.y + tMax * tMax * end.y
+                        drawCircle(
+                            color = (if (isDelivered) ZomatoGreen else ZomatoRed).copy(alpha = 0.22f),
+                            radius = 30f,
+                            center = Offset(rx, ry)
+                        )
+                        drawCircle(
+                            color = if (isDelivered) ZomatoGreen else ZomatoRed,
+                            radius = 16f,
+                            center = Offset(rx, ry)
+                        )
+                        drawCircle(color = Color.White, radius = 6f, center = Offset(rx, ry))
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color.White.copy(alpha = 0.94f),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(12.dp)
+                    ) {
+                        Text(
+                            text = "🏪 $firstRestaurant",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = ZomatoDark,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color.White.copy(alpha = 0.94f),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(12.dp)
+                    ) {
+                        Text(
+                            text = "🏠 ${order.address.substringBefore(",")}",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = ZomatoGreen,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                if (!isDelivered) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Surface(modifier = Modifier.size(40.dp), shape = CircleShape, color = ZomatoSoftRed) {
+                                Box(contentAlignment = Alignment.Center) { Text("🛵", fontSize = 20.sp) }
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text("Rohan Kumar", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = ZomatoDark)
+                                Text("Delivery Partner • 4.8 ★", fontSize = 11.sp, color = ZomatoGray)
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = onChatPartner,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier.height(34.dp),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Chat", fontSize = 12.sp, color = ZomatoDark)
+                            }
+                            Button(
+                                onClick = onCallPartner,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier.height(34.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = ZomatoGreen)
+                            ) {
+                                Text("Call", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Visual vertical step-by-step timeline card
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = ZomatoWhite)
+            ) {
+                Column(modifier = Modifier.padding(18.dp)) {
+                    Text("Live Order Timeline", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = ZomatoDark)
+                    Spacer(Modifier.height(14.dp))
+
+                    orderStatusSteps.forEachIndexed { index, stepTitle ->
+                        val completed = index < order.statusIndex || isDelivered
+                        val active = index == order.statusIndex && !isDelivered
+                        val isLast = index == orderStatusSteps.lastIndex
+
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.width(34.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            when {
+                                                completed -> ZomatoGreen
+                                                active -> ZomatoSoftRed
+                                                else -> ZomatoBg
+                                            }
+                                        )
+                                        .then(
+                                            if (active) Modifier.border(2.dp, ZomatoRed, CircleShape) else Modifier
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    when {
+                                        completed -> Text("✓", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
+                                        active -> Box(Modifier.size(10.dp).background(ZomatoRed, CircleShape))
+                                        else -> Box(Modifier.size(8.dp).background(Color(0xFFBDBDBD), CircleShape))
+                                    }
+                                }
+                                if (!isLast) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(3.dp)
+                                            .height(40.dp)
+                                            .background(if (index < order.statusIndex) ZomatoGreen else ZomatoBorder)
+                                    )
+                                }
+                            }
+
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f).padding(bottom = if (isLast) 0.dp else 18.dp)) {
+                                Text(
+                                    text = stepTitle,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (active || completed) FontWeight.ExtraBold else FontWeight.Medium,
+                                    color = if (active) ZomatoRed else if (completed) ZomatoDark else ZomatoGray
+                                )
+                                Text(
+                                    text = orderStatusDescriptions.getOrElse(index) { "" },
+                                    fontSize = 11.sp,
+                                    color = ZomatoGray
+                                )
+                            }
+                        }
+                    }
+
+                    if (!isDelivered) {
+                        Spacer(Modifier.height(14.dp))
+                        Button(
+                            onClick = onAdvanceStatus,
+                            modifier = Modifier.fillMaxWidth().height(46.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = ZomatoRed)
+                        ) {
+                            val nextLabel = orderStatusSteps.getOrElse(order.statusIndex + 1) { "Delivered" }
+                            Text("Update Status to: $nextLabel →", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            // Rate order with star sprinkle burst once delivered
+            if (isDelivered) {
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFFFBF0)),
+                    border = BorderStroke(1.dp, ZomatoGold.copy(alpha = 0.4f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(18.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = if (order.rating > 0) "Thanks for rating your order!" else "Rate Your Order",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = ZomatoDark
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text("Tap a star for sprinkles & feedback", fontSize = 12.sp, color = ZomatoGray)
+                        Spacer(Modifier.height(10.dp))
+                        InteractiveStarRating(
+                            rating = order.rating,
+                            onRate = { stars -> onRateOrder(stars, selectedTag) },
+                            starSize = 36.dp
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(listOf("Delicious", "Hot & Fresh", "Fast Delivery", "Great Packing")) { tag ->
+                                val selected = selectedTag == tag
+                                Surface(
+                                    shape = RoundedCornerShape(50.dp),
+                                    color = if (selected) ZomatoSoftRed else ZomatoWhite,
+                                    border = BorderStroke(1.dp, if (selected) ZomatoRed else ZomatoBorder),
+                                    modifier = Modifier.clickable {
+                                        selectedTag = if (selected) "" else tag
+                                        if (order.rating > 0) onRateOrder(order.rating, selectedTag)
+                                    }
+                                ) {
+                                    Text(
+                                        tag,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (selected) ZomatoRed else ZomatoDark,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Order summary
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = ZomatoWhite)
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Order Details", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, color = ZomatoDark)
+                    order.items.forEach { (id, qty) ->
+                        val dish = findRecipe(id)
+                        if (dish != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                FoodImage(
+                                    recipe = dish,
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text("${qty}× ${dish.name}", fontSize = 13.sp, modifier = Modifier.weight(1f), color = ZomatoDark)
+                                Text("₹${dish.price * qty}", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = ZomatoDark)
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = ZomatoBg)
+                    BillRow("Total Paid (${order.paymentMethod})", "₹${order.totalAmount}", valueColor = ZomatoGreen)
+                    Text("Placed: ${order.placedAt}", fontSize = 11.sp, color = ZomatoGray)
+                    Spacer(Modifier.height(4.dp))
+                    OutlinedButton(
+                        onClick = onReorder,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, ZomatoRed)
+                    ) {
+                        Text("Reorder These Items", color = ZomatoRed, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ==================================================
+// 18. EMPTY STATE
 // ==================================================
 
 @Composable
